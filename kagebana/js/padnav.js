@@ -55,13 +55,13 @@ const PADNAV = {
   },
   center(e) { const r = e.getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; },
 
-  setFocus(e) {
+  setFocus(e, scroll = true) {
     if (this.el && this.el !== e) this.el.classList.remove('padfocus');
     this.el = e;
     if (!e) return;
     e.classList.add('padfocus');
     this.lastKey = this.keyOf(e); this.lastPt = this.center(e);
-    try { e.scrollIntoView({ block: 'nearest', inline: 'nearest' }); } catch (err) { /* old browser */ }
+    if (scroll) try { e.scrollIntoView({ block: 'nearest', inline: 'nearest' }); } catch (err) { /* old browser */ }
   },
   /* Menus redraw after most clicks, which throws the highlighted button away. Find it again. */
   refocus(list) {
@@ -73,10 +73,12 @@ const PADNAV = {
       return this.setFocus(list.reduce((a, b) => { const ca = this.center(a), cb = this.center(b); return Math.hypot(cb.x - p.x, cb.y - p.y) < Math.hypot(ca.x - p.x, ca.y - p.y) ? b : a; }));
     }
     // A new menu: start on its main button.
-    this.setFocus(list.find(e => e.classList.contains('big') && e.classList.contains('btn')) || list[0] || null);
+    // (Without scrolling to it: a long page should open at its top, not at its button.)
+    this.setFocus(list.find(e => e.classList.contains('big') && e.classList.contains('btn')) || list[0] || null, false);
   },
-  move(list, dx, dy) {
-    if (!this.el) return this.refocus(list);
+  /* The nearest stop in a direction, or null. */
+  find(list, dx, dy) {
+    if (!this.el) return null;
     const c = this.center(this.el);
     let best = null, bs = Infinity;
     for (const e of list) {
@@ -87,7 +89,39 @@ const PADNAV = {
       const s = along + across * 2.2;
       if (s < bs) { bs = s; best = e; }
     }
-    if (best) { this.setFocus(best); SFX.play('ui'); }
+    return best;
+  },
+  /* The box that scrolls (the menu panel, or a list inside it). */
+  scroller(box) {
+    for (let e = this.el || box; e && e !== document.body; e = e.parentElement) {
+      const st = getComputedStyle(e);
+      if (/(auto|scroll)/.test(st.overflowY) && e.scrollHeight > e.clientHeight + 2) return e;
+      if (e === box) break;
+    }
+    return box.scrollHeight > box.clientHeight + 2 ? box : null;
+  },
+  inView(e, sc) {
+    if (!e || !sc) return true;
+    const r = e.getBoundingClientRect(), v = sc.getBoundingClientRect();
+    return r.bottom > v.top + 4 && r.top < v.bottom - 4;
+  },
+  /* Right stick: scroll freely. The highlight follows onto something still on screen. */
+  stickScroll(box, list, dt) {
+    const ax = Input.pad.axes, y = ax[3] || 0;
+    if (Math.abs(y) < 0.25) return;
+    const sc = this.scroller(box);
+    if (!sc) return;
+    Input.usingPad = true;
+    sc.scrollTop += y * Math.abs(y) * 1100 * dt;
+    if (!this.inView(this.el, sc)) {
+      const v = sc.getBoundingClientRect(), mid = (v.top + v.bottom) / 2;
+      const vis = list.filter(e => this.inView(e, sc));
+      if (vis.length) {
+        const pick = vis.reduce((a, b) => Math.abs(this.center(b).y - mid) < Math.abs(this.center(a).y - mid) ? b : a);
+        if (this.el) this.el.classList.remove('padfocus');
+        this.el = pick; pick.classList.add('padfocus'); this.lastKey = this.keyOf(pick); this.lastPt = this.center(pick);
+      }
+    }
   },
   /* Sliders and dropdowns take left / right as a value change. */
   adjust(e, dir) {
@@ -119,9 +153,14 @@ const PADNAV = {
   dir(now) {
     const p = Input.pad, ax = p.axes, b = Input.padNow || [];
     let d = b[12] ? 'u' : b[13] ? 'd' : b[14] ? 'l' : b[15] ? 'r' : null;
+    if (!d && p.mapping !== 'standard' && ax.length > 7) {
+      // Some Android pads report the D-pad as a hat on axes 6 / 7 instead of as buttons.
+      const hx = ax[6] || 0, hy = ax[7] || 0;
+      d = hy < -0.5 ? 'u' : hy > 0.5 ? 'd' : hx < -0.5 ? 'l' : hx > 0.5 ? 'r' : null;
+    }
     if (!d) {
       const x = ax[0] || 0, y = ax[1] || 0;
-      if (Math.hypot(x, y) > 0.55) d = Math.abs(x) > Math.abs(y) ? (x < 0 ? 'l' : 'r') : (y < 0 ? 'u' : 'd');
+      if (Math.hypot(x, y) > 0.5) d = Math.abs(x) > Math.abs(y) ? (x < 0 ? 'l' : 'r') : (y < 0 ? 'u' : 'd');
     }
     if (now < this.block) { this.held = d; this.holdT = now + 380; return null; }
     if (d !== this.held) { this.held = d; this.holdT = now + 380; return d; }
@@ -137,7 +176,7 @@ const PADNAV = {
     // Buttons still held from gameplay (or from the press that opened this menu) don't count.
     if (fresh) { Input.padHit = []; this.block = now + 250; }
     const d = this.dir(now);
-    const any = d || (Input.padHit || []).some(Boolean);
+    const any = d || (Input.padHit || []).some(Boolean) || Math.abs(Input.pad.axes[3] || 0) > 0.25;
     if (!Input.usingPad && !any) return;
 
     if (r.dialogue) {
@@ -156,8 +195,21 @@ const PADNAV = {
     const v = { u: [0, -1], d: [0, 1], l: [-1, 0], r: [1, 0] }[d];
     if (v) {
       if (v[1] === 0 && this.el && this.adjust(this.ctl(this.el), v[0])) { /* changed a value */ }
-      else this.move(list, v[0], v[1]);
+      else {
+        const best = this.find(list, v[0], v[1]), sc = v[1] ? this.scroller(r.box) : null;
+        let scrolled = false;
+        // Text between here and the next button (or no button at all): scroll through it first,
+        // so nothing gets skipped. Once the next button is on screen, the highlight moves to it.
+        if (sc && (!best || !this.inView(best, sc))) {
+          const before = sc.scrollTop;
+          sc.scrollTop += v[1] * sc.clientHeight * 0.4;
+          scrolled = sc.scrollTop !== before;
+        }
+        if (!scrolled && best) { this.setFocus(best); SFX.play('ui'); }
+      }
     }
+    const dt = Math.min(0.05, (now - (this.lastT || now)) / 1000); this.lastT = now;
+    this.stickScroll(r.box, list, dt);
     if (hit(0)) this.press(this.el);
     else if (hit(1) || (hit(9) && UI.modal && G.scene !== 'title')) this.back();
     else if (hit(4) || hit(5)) {
