@@ -19,9 +19,69 @@ const SAVE = {
       settings: { vol: 0.7, sfx: 0.8, music: 0.5, shake: true, dmgNum: true, touch: 'auto', touchFs: true, gfx: 'auto', binds: JSON.parse(JSON.stringify(DEFAULT_BINDS)) },
     };
   },
+  /* Save safety. Two copies of the game open at once (the installed app and a browser tab, or one
+     left in the background) used to overwrite each other, so an old copy could save its old (or
+     brand new) progress over the real save. Every save is now stamped; before saving, the game checks
+     no other copy has saved since this one loaded, and reloads to pick up the newer save if one has.
+     A backup also goes to IndexedDB, and is offered back if the save ever goes missing. */
+  known: null, stale: false, reloading: false, warnT: 0, backupT: 0, backupBlocked: false,
+  stampOf(raw) { if (!raw) return null; try { const v = JSON.parse(raw).savedAt; return v == null ? 0 : v; } catch (e) { return 'bad'; } },
+  reloadForNewer() {
+    if (this.reloading) return;
+    this.reloading = true;
+    try { UI.toast('Saved in another window. Loading the newest save…', '#9fd0ff'); } catch (e) { /* UI not ready */ }
+    setTimeout(() => location.reload(), 1400);
+  },
+  inRun() { return typeof G !== 'undefined' && G.scene === 'run'; },
+  idb() {
+    return new Promise((res, rej) => {
+      const q = indexedDB.open('kagebana-save-backup', 1);
+      q.onupgradeneeded = () => q.result.createObjectStore('kv');
+      q.onsuccess = () => res(q.result); q.onerror = () => rej(q.error);
+    });
+  },
+  async idbDo(mode, fn) { const db = await this.idb(); return new Promise(res => { const t = db.transaction('kv', mode), st = t.objectStore('kv'); const q = fn(st); t.oncomplete = () => res(q && q.result); t.onerror = () => res(undefined); }); },
+  backup(raw, force) {
+    if (!raw || this.backupBlocked || typeof indexedDB === 'undefined') return;
+    if (!force && Date.now() - this.backupT < 60000) return;
+    this.backupT = Date.now();
+    this.idbDo('readwrite', st => st.put({ at: Date.now(), raw }, 'save')).catch(() => {});
+  },
+  guard() {
+    const had = this.known !== null;
+    this.backupBlocked = !had;
+    addEventListener('storage', e => {
+      if (e.key !== this.key && e.key !== null) return;
+      if (this.stampOf(e.newValue) === this.known) return;
+      this.stale = true;
+      if (!this.inRun()) this.reloadForNewer();
+    });
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState !== 'visible') return;
+      const now = this.stampOf(localStorage.getItem(this.key));
+      if (now !== null && now !== this.known) { this.stale = true; if (!this.inRun()) this.reloadForNewer(); }
+    });
+    const onReady = () => {
+      if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
+      if (typeof indexedDB === 'undefined') return;
+      if (had) { this.backup(localStorage.getItem(this.key), true); return; }
+      this.idbDo('readonly', st => st.get('save')).then(b => {
+        if (!b || !b.raw) { this.backupBlocked = false; return; }
+        if (confirm('Your Kagebana save seems to be missing, but a backup from ' + new Date(b.at).toLocaleString() + ' was found. Restore it?')) {
+          this.stale = this.reloading = true;
+          localStorage.setItem(this.key, b.raw);
+          location.reload();
+        } else this.backupBlocked = false;
+      }).catch(() => { this.backupBlocked = false; });
+    };
+    // The game may start from the page's load event itself, after it has fired.
+    if (document.readyState === 'complete') setTimeout(onReady, 0); else addEventListener('load', onReady);
+  },
   load() {
-    let d = null;
-    try { d = JSON.parse(localStorage.getItem(this.key)); } catch (e) { d = null; }
+    let d = null, raw = null;
+    try { raw = localStorage.getItem(this.key); d = JSON.parse(raw); } catch (e) { d = null; }
+    this.known = this.stampOf(raw);
+    if (!this.guarded) { this.guarded = true; this.guard(); }
     const def = this.defaults();
     if (!d || typeof d !== 'object') d = def;
     for (const k in def) if (d[k] === undefined) d[k] = def[k];
@@ -31,8 +91,26 @@ const SAVE = {
     this.data = d;
     this.applySettings();
   },
-  save() { try { localStorage.setItem(this.key, JSON.stringify(this.data)); } catch (e) { /* storage full or blocked */ } },
-  wipe() { this.data = this.defaults(); this.save(); },
+  save() {
+    if (this.stale || this.reloading) { this.reloadForNewer(); return; }
+    let now = null;
+    try { now = this.stampOf(localStorage.getItem(this.key)); } catch (e) { /* blocked */ }
+    if (now !== null && now !== this.known) { this.stale = true; this.reloadForNewer(); return; }
+    try {
+      this.data.savedAt = Date.now();
+      const raw = JSON.stringify(this.data);
+      localStorage.setItem(this.key, raw);
+      this.known = this.data.savedAt;
+      this.backup(raw);
+    } catch (e) {
+      if (Date.now() - this.warnT > 60000) { this.warnT = Date.now(); try { UI.toast('⚠ Progress could not be saved (storage full?)', '#ff8080', 6); } catch (err) { /* UI not ready */ } }
+    }
+  },
+  wipe() {
+    this.data = this.defaults();
+    this.save();
+    this.backupT = 0; this.backup(localStorage.getItem(this.key), true); // the erased save shouldn't be offered back
+  },
   exists() { try { return !!localStorage.getItem(this.key); } catch (e) { return false; } },
   applySettings() {
     const s = this.data.settings;
